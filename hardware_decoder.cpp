@@ -1,8 +1,12 @@
 // MIT; same license as EIRTeam.FFmpeg.
 #include "hardware_decoder.h"
+#include <cstddef>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <cstddef>
+#include <mutex>
+#include <string>
+#include <unordered_set>
 
 extern "C" {
 #include <libavutil/pixdesc.h>
@@ -10,6 +14,27 @@ extern "C" {
 
 namespace eirteam {
 namespace {
+// File clips on trendboard (ProRes 4444 / CineForm) open per-hand on hosts with
+// 16+ cores; leaving thread_count=0 spawns 16 FFmpeg frame threads and 16x heap
+// decode buffers per open. Cap file software decode to 4 threads while keeping
+// live low-latency streams at FFmpeg's default (0).
+constexpr int FILE_SOFTWARE_DECODE_THREADS = 4;
+
+int software_thread_count(const char *path) {
+	return (path && std::strcmp(path, "file") == 0) ? FILE_SOFTWARE_DECODE_THREADS : 0;
+}
+
+bool claim_first_info_report(const std::string &line) {
+	static std::mutex seen_mutex;
+	static std::unordered_set<std::string> seen_lines;
+	std::lock_guard<std::mutex> lock(seen_mutex);
+	return seen_lines.insert(line).second;
+}
+
+void log_once_per_signature(const char *line) {
+	const int level = claim_first_info_report(line) ? AV_LOG_INFO : AV_LOG_VERBOSE;
+	av_log(nullptr, level, "%s", line);
+}
 bool opaque_420(AVPixelFormat format) {
 	return format == AV_PIX_FMT_YUV420P || format == AV_PIX_FMT_NV12;
 }
@@ -108,8 +133,10 @@ bool HardwareDecoder::hardware_context(const AVCodecContext *context) const {
 
 void HardwareDecoder::report_open(const AVCodec *codec, bool hardware) const {
 	const char *device = hardware ? av_hwdevice_get_type_name(platform_device()) : "software";
-	av_log(nullptr, AV_LOG_INFO, "[idx-ffmpeg] path=%s mode=%s selected=%s codec=%s reason=%s\n",
+	char line[512];
+	std::snprintf(line, sizeof(line), "[idx-ffmpeg] path=%s mode=%s selected=%s codec=%s reason=%s\n",
 			path, software_requested() ? "software" : "auto", device, codec->name, reason);
+	log_once_per_signature(line);
 }
 
 int HardwareDecoder::open(AVCodecContext **context, const AVCodec *codec,
@@ -127,7 +154,7 @@ int HardwareDecoder::open(AVCodecContext **context, const AVCodec *codec,
 		int result = avcodec_parameters_to_context(*context, parameters);
 		(*context)->pkt_timebase = time_base;
 		(*context)->flags |= flags;
-		(*context)->thread_count = 0;
+		(*context)->thread_count = software_thread_count(path);
 		return result;
 	};
 	int result = allocate();
@@ -308,9 +335,11 @@ int HardwareDecoder::download(AVFrame *frame) {
 	const int active = hardware ? platform_device() : AV_HWDEVICE_TYPE_NONE;
 	if (!reported_frame || active_device.load() != active) {
 		active_device.store(active);
-		av_log(nullptr, AV_LOG_INFO, "[idx-ffmpeg] path=%s active=%s cpu_format=%s\n", path,
+		char line[256];
+		std::snprintf(line, sizeof(line), "[idx-ffmpeg] path=%s active=%s cpu_format=%s\n", path,
 				hardware ? av_hwdevice_get_type_name(platform_device()) : "software",
 				av_get_pix_fmt_name((AVPixelFormat)frame->format));
+		log_once_per_signature(line);
 		reported_frame = true; // only a successfully downloaded frame confirms hardware
 	}
 	return 0;
