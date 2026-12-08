@@ -1,9 +1,12 @@
 // Deterministic libavcodec tests: no Godot, services or physical GPU required.
 #include "../hardware_decoder.h"
+#include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
+#include <string>
+#include <vector>
 
 namespace {
 int failures = 0;
@@ -185,11 +188,132 @@ void download() {
 	av_frame_free(&frame);
 	av_frame_free(&saved);
 }
+
+struct CapturedLog {
+	int level;
+	std::string text;
+};
+
+std::vector<CapturedLog> *captured_logs = nullptr;
+
+void capture_av_log(void *, int level, const char *fmt, va_list vl) {
+	if (!captured_logs) {
+		return;
+	}
+	char buf[1024];
+	std::vsnprintf(buf, sizeof(buf), fmt, vl);
+	if (std::strncmp(buf, "[idx-ffmpeg]", 12) == 0) {
+		captured_logs->push_back(CapturedLog{level, buf});
+	}
+}
+
+int count_logs(const std::vector<CapturedLog> &logs, int level, const char *needle) {
+	int count = 0;
+	for (const CapturedLog &entry : logs) {
+		if (entry.level == level && entry.text.find(needle) != std::string::npos) {
+			++count;
+		}
+	}
+	return count;
+}
+
+int observed_thread_count = -1;
+
+int record_threads_open(AVCodecContext *context, const AVCodec *codec, AVDictionary **options) {
+	observed_thread_count = context->thread_count;
+	return avcodec_open2(context, codec, options);
+}
+
+void logging_and_threads() {
+	std::vector<CapturedLog> logs;
+	captured_logs = &logs;
+	av_log_set_callback(capture_av_log);
+
+	AVCodecParameters *parameters = avcodec_parameters_alloc();
+	parameters->codec_type = AVMEDIA_TYPE_VIDEO;
+	parameters->codec_id = AV_CODEC_ID_H264;
+	parameters->format = AV_PIX_FMT_YUV420P;
+	parameters->profile = AV_PROFILE_H264_HIGH;
+	parameters->width = 128;
+	parameters->height = 72;
+	const AVCodec *codec = avcodec_find_decoder(AV_CODEC_ID_H264);
+
+	eirteam::HardwareDecoder::Operations ops;
+	ops.create_device = no_device;
+	ops.open_codec = record_threads_open;
+	AVCodecContext *context = nullptr;
+
+	// File path caps software decode to 4 threads and deduplicates identical open logs.
+	mode("software");
+	eirteam::HardwareDecoder file_a("file", ops);
+	CHECK(file_a.open(&context, codec, parameters, AVRational{1, 90000}) == 0);
+	CHECK(observed_thread_count == 4);
+	eirteam::HardwareDecoder file_b("file", ops);
+	CHECK(file_b.open(&context, codec, parameters, AVRational{1, 90000}) == 0);
+	CHECK(observed_thread_count == 4);
+
+	// Distinct reason ("device_unavailable") logs once at INFO, repeat goes to VERBOSE.
+	mode("auto");
+	eirteam::HardwareDecoder file_c("file", ops);
+	CHECK(file_c.open(&context, codec, parameters, AVRational{1, 90000}) == 0);
+	CHECK(observed_thread_count == 4);
+	eirteam::HardwareDecoder file_d("file", ops);
+	CHECK(file_d.open(&context, codec, parameters, AVRational{1, 90000}) == 0);
+
+	// Live path leaves thread_count at 0 and still logs its distinct open line once at INFO.
+	mode("software");
+	eirteam::HardwareDecoder live_a("live", ops);
+	CHECK(live_a.open(&context, codec, parameters, AVRational{1, 90000}) == 0);
+	CHECK(observed_thread_count == 0);
+	eirteam::HardwareDecoder live_b("live", ops);
+	CHECK(live_b.open(&context, codec, parameters, AVRational{1, 90000}) == 0);
+	CHECK(observed_thread_count == 0);
+
+	CHECK(count_logs(logs, AV_LOG_INFO, "path=file mode=software selected=software codec=h264 reason=software_requested_or_invalid_mode") == 1);
+	CHECK(count_logs(logs, AV_LOG_VERBOSE, "path=file mode=software selected=software codec=h264 reason=software_requested_or_invalid_mode") == 1);
+	CHECK(count_logs(logs, AV_LOG_INFO, "path=file mode=auto selected=software codec=h264 reason=device_unavailable") == 1);
+	CHECK(count_logs(logs, AV_LOG_VERBOSE, "path=file mode=auto selected=software codec=h264 reason=device_unavailable") == 1);
+	CHECK(count_logs(logs, AV_LOG_INFO, "path=live mode=software selected=software codec=h264 reason=software_requested_or_invalid_mode") == 1);
+	CHECK(count_logs(logs, AV_LOG_VERBOSE, "path=live mode=software selected=software codec=h264 reason=software_requested_or_invalid_mode") == 1);
+
+	// Demotions are exceptional runtime events and must always log at INFO.
+	file_c.demote("unit_repeat_demote");
+	file_d.demote("unit_repeat_demote");
+	CHECK(count_logs(logs, AV_LOG_INFO, "path=file fallback=software reason=unit_repeat_demote") == 2);
+
+	// Duplicate active= download lines downgrade to VERBOSE after first occurrence.
+	eirteam::HardwareDecoder::Operations dl_ops;
+	dl_ops.transfer = transfer;
+	dl_ops.transfer_formats = formats;
+	AVFrame *frame_a = av_frame_alloc();
+	frame_a->format = AV_PIX_FMT_VAAPI;
+	frame_a->width = 64;
+	frame_a->height = 32;
+	frame_a->hw_frames_ctx = av_buffer_allocz(sizeof(AVHWFramesContext));
+	frame_a->buf[0] = av_buffer_alloc(1);
+	frame_a->data[0] = frame_a->buf[0]->data;
+	((AVHWFramesContext *)frame_a->hw_frames_ctx->data)->sw_format = AV_PIX_FMT_NV12;
+	AVFrame *frame_b = av_frame_clone(frame_a);
+	eirteam::HardwareDecoder dl_a("file", dl_ops);
+	eirteam::HardwareDecoder dl_b("file", dl_ops);
+	CHECK(dl_a.download(frame_a) == 0);
+	CHECK(dl_b.download(frame_b) == 0);
+	CHECK(count_logs(logs, AV_LOG_INFO, "path=file active=") == 1);
+	CHECK(count_logs(logs, AV_LOG_VERBOSE, "path=file active=") == 1);
+
+	av_frame_free(&frame_a);
+	av_frame_free(&frame_b);
+	avcodec_free_context(&context);
+	avcodec_parameters_free(&parameters);
+	av_log_set_callback(av_log_default_callback);
+	captured_logs = nullptr;
+}
 }
 
 int main() {
 	selection();
 	download();
+	logging_and_threads();
 	std::printf("%s hardware selection, fresh software fallback, transfer properties and ownership\n", failures ? "FAIL" : "PASS");
 	return failures ? 1 : 0;
 }
