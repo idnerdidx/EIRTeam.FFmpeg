@@ -58,6 +58,7 @@ using namespace godot;
 
 #include "ffmpeg_codec.h"
 #include "ffmpeg_frame.h"
+#include "frame_pool.h"
 #include "packed_frame_scaler.h"
 #include "hardware_decoder.h"
 extern "C" {
@@ -112,6 +113,26 @@ public:
 	DecodedAudioFrame(double p_time) { time = p_time; };
 };
 
+struct GodotImagePoolTraits {
+	static bool is_uniquely_owned(const Ref<Image> &p_handle) {
+		return !p_handle.is_valid() || p_handle->get_reference_count() <= 1;
+	}
+
+	static void reset_handle(Ref<Image> &p_handle) {
+		p_handle.unref();
+	}
+
+	static void resize_buffer(PackedByteArray &p_buffer, int p_size) {
+		if (p_buffer.size() != p_size) {
+			p_buffer.resize(p_size);
+		}
+	}
+
+	static void clear_buffer(PackedByteArray &p_buffer) {
+		p_buffer.clear();
+	}
+};
+
 class VideoDecoder : public RefCounted {
 public:
 	enum HardwareVideoDecoder {
@@ -140,6 +161,8 @@ private:
 	Ref<core_bind::Mutex> audio_buffer_mutex;
 
 	PackedFrameScaler rgba_scaler;
+	LifecycleFramePool<PackedByteArray, Ref<Image>, GodotImagePoolTraits, 8> rgba_pool;
+	LifecycleFramePool<PackedByteArray, Ref<Image>, GodotImagePoolTraits, 8> plane_pool[4];
 	eirteam::HardwareDecoder hardware_decoder{"file"};
 	bool hardware_decode_failed = false;
 	bool packed_hw_output = false;
@@ -197,6 +220,7 @@ private:
 	void _read_decoded_audio_frames(AVFrame *p_received_frame);
 
 	void _hw_transfer_frame_return(Ref<FFmpegFrame> p_hw_frame);
+	void _clear_frame_pools();
 
 	// Scale/convert into a caller-owned packed buffer of exactly width * height * bytes per
 	// pixel; see PackedFrameScaler for when that is zero-copy. Does NOT return p_frame to
