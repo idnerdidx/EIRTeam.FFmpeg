@@ -49,72 +49,6 @@ extern "C" {
 
 const int MAX_PENDING_FRAMES = 3;
 
-namespace {
-
-// Slots per pixel-buffer pool. Only has to be long enough that a slot's Image is
-// normally released before the ring comes round to it again; a miss is not an error,
-// it costs one allocation - which is what EVERY frame cost before the pool existed.
-constexpr int FRAME_POOL_SLOTS = 8;
-
-// A pool of reusable pixel buffers, recycled by ACTUAL LIFETIME rather than by position.
-//
-// Image::create_from_data does not copy - it keeps a copy-on-write reference to the
-// PackedByteArray it is handed. So a buffer whose Image is still alive cannot be written
-// again without ptrw() detaching it, i.e. allocating. A plain round-robin ring assumes
-// the consumer has drained by the time the index wraps, and that is not guaranteed:
-// _read_decoded_frames' receive loop can emit a whole burst of delayed frames in a single
-// call (MAX_PENDING_FRAMES is only checked BEFORE the call, not inside it), so more Images
-// can be live at once than the ring is long. Then every frame silently pays the very
-// allocation the pool exists to avoid, while the comment claims otherwise.
-//
-// acquire() instead asks each slot whether its Image has actually been released, and drops
-// the pool's own reference before returning the buffer, so ptrw() sees a refcount of 1 and
-// writes in place. If every slot is genuinely still in flight it hands back a separate
-// overflow buffer: one allocation, and never a frame rewritten under a live consumer.
-struct FramePool {
-	PackedByteArray bufs[FRAME_POOL_SLOTS];
-	Ref<Image> held[FRAME_POOL_SLOTS];
-	PackedByteArray overflow;
-	int next = 0;
-	int last_acquired = -1;
-
-	PackedByteArray &acquire(int p_size) {
-		for (int i = 0; i < FRAME_POOL_SLOTS; i++) {
-			const int slot = (next + i) % FRAME_POOL_SLOTS;
-			// held[] is the pool's own reference. A count above 1 means someone else - the
-			// playback queue, the on-screen frame - still holds this Image.
-			if (held[slot].is_valid() && held[slot]->get_reference_count() > 1) {
-				continue;
-			}
-			held[slot].unref(); // drop ours; the byte array is now uniquely the pool's
-			next = (slot + 1) % FRAME_POOL_SLOTS;
-			last_acquired = slot;
-			PackedByteArray &buf = bufs[slot];
-			if (buf.size() != p_size) {
-				buf.resize(p_size);
-			}
-			return buf;
-		}
-		last_acquired = -1;
-		// Every slot still in flight. The overflow buffer is shared, so handing it out twice
-		// is safe only because the second ptrw() CoW-detaches it away from the first Image.
-		if (overflow.size() != p_size) {
-			overflow.resize(p_size);
-		}
-		return overflow;
-	}
-
-	// Record the Image built from the last acquire(), so that slot can be recycled once the
-	// consumer lets go of it.
-	void retain(const Ref<Image> &p_image) {
-		if (last_acquired >= 0) {
-			held[last_acquired] = p_image;
-		}
-	}
-};
-
-} // namespace
-
 bool is_hardware_pixel_format(AVPixelFormat p_fmt) {
 	switch (p_fmt) {
 		case AV_PIX_FMT_VDPAU:
@@ -374,6 +308,7 @@ void VideoDecoder::_thread_func(void *userdata) {
 
 	av_packet_free(&packet);
 	av_frame_free(&receive_frame);
+	decoder->_clear_frame_pools();
 
 	if (decoder->decoder_state != DecoderState::FAULTED) {
 		decoder->decoder_state = DecoderState::STOPPED;
@@ -540,9 +475,8 @@ void VideoDecoder::_read_decoded_frames(AVFrame *p_received_frame) {
 		int width = frame->get_frame()->width;
 		int height = frame->get_frame()->height;
 		{
-			// See FramePool: recycles by frame lifetime, so a burst of delayed frames from the
+			// See LifecycleFramePool: recycles by frame lifetime, so a burst of delayed frames from the
 			// receive loop can't hand out a buffer an earlier Image is still reading.
-			static thread_local FramePool rgba_pool;
 			PackedByteArray &pooled_frame = rgba_pool.acquire(width * height * 4);
 			bool scaled = _scale_frame_into(frame, AVPixelFormat::AV_PIX_FMT_RGBA, 4, pooled_frame.ptrw());
 			// _scale_frame_into does not return the frame; we own it either way.
@@ -647,7 +581,7 @@ bool VideoDecoder::_scale_frame_into(Ref<FFmpegFrame> p_frame, AVPixelFormat p_t
 
 
 Ref<DecodedFrame> VideoDecoder::_unwrap_yuv_frame(double p_frame_time, Ref<FFmpegFrame> p_frame, FFmpegFrameFormat p_out_format) {
-	// One pool PER PLANE, persisted across frames on this decode thread.
+	// One pool PER PLANE, persisted on this VideoDecoder across frames.
 	// The previous form constructed a PackedByteArray per call, resized it to
 	// linesize*height (larger than needed), then resized it AGAIN down to
 	// width*height - so every frame paid two fresh allocations per plane plus the
@@ -658,7 +592,6 @@ Ref<DecodedFrame> VideoDecoder::_unwrap_yuv_frame(double p_frame_time, Ref<FFmpe
 	// Image::create_from_data keeps a copy-on-write reference, and decoded frames stay
 	// queued, so the next frame's ptrw() detaches and allocates anyway. Pool per plane
 	// and recycle on release, exactly as the RGBA path does.
-	static thread_local FramePool plane_pool[4];
 	Ref<DecodedFrame> out_frame = memnew(DecodedFrame(p_frame_time, Ref<Image>()));
 	const int frame_plane_count = p_out_format == FFmpegFrameFormat::YUV420P ? 3 : 4;
 	for (size_t plane_i = 0; plane_i < frame_plane_count; plane_i++) {
@@ -873,12 +806,20 @@ VideoDecoder::VideoDecoder(Ref<FileAccess> p_file) {
 	audio_buffer_mutex.instantiate();
 }
 
+void VideoDecoder::_clear_frame_pools() {
+	rgba_pool.clear();
+	for (LifecycleFramePool<PackedByteArray, Ref<Image>, GodotImagePoolTraits, 8> &pool : plane_pool) {
+		pool.clear();
+	}
+}
+
 VideoDecoder::~VideoDecoder() {
 	if (thread != nullptr) {
 		thread_abort.set_to(true);
 		thread->join();
 		memdelete(thread);
 	}
+	_clear_frame_pools();
 
 	if (format_context != nullptr && input_opened) {
 		avformat_close_input(&format_context);
